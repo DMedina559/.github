@@ -28,6 +28,11 @@ on:
         required: false
         default: '24'
         type: string
+      cache-npm:
+        description: Whether to cache npm dependencies when setting up Node.js
+        required: false
+        default: true
+        type: boolean
       install-command:
         description: Command to install caller dependencies before codegen
         required: false
@@ -69,29 +74,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
-      - name: Resolve sync token
-        id: auth
-        uses: DMedina559/.github/actions/get-sync-token@main
-        with:
-          app-id: ${{ secrets.SYNC_APP_ID }}
-          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
-          repositories: ${{ github.event.repository.name }}
-          fallback-token: ${{ secrets.CROSS_REPO_TOKEN }}
-
-      - name: Validate sync token
-        if: steps.auth.outputs.token == ''
-        run: |
-          echo "Configure SYNC_APP_ID + SYNC_APP_PRIVATE_KEY (recommended) or CROSS_REPO_TOKEN." >&2
-          exit 1
-
       - name: Checkout target repository
         uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target-branch }}
-          token: ${{ steps.auth.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Checkout bedrock-server-manager
         uses: actions/checkout@v7
@@ -99,6 +89,7 @@ jobs:
           repository: DMedina559/bedrock-server-manager
           ref: ${{ inputs.backend-ref }}
           path: .bsm-backend
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python
@@ -111,31 +102,38 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
-          cache: npm
-
-      - name: Install backend for contract export
-        run: python -m pip install -e ./.bsm-backend
+          cache: ${{ inputs.cache-npm && 'npm' || '' }}
 
       - name: Install target repository dependencies
         if: inputs.install-command != ''
         run: ${{ inputs.install-command }}
 
+      - name: Install exact backend for contract export and tests
+        run: python -m pip install -e ./.bsm-backend
+
       - name: Export backend OpenAPI contract
         id: export
+        env:
+          OPENAPI_OUTPUT: ${{ inputs.openapi-output }}
+          EXPECTED_HASH: ${{ inputs.contract-hash }}
         run: |
-          mkdir -p "$(dirname "${{ inputs.openapi-output }}")"
-          python -m bedrock_server_manager.web.contract --output "${{ inputs.openapi-output }}"
-          hash=$(sha256sum "${{ inputs.openapi-output }}" | awk '{print $1}')
+          mkdir -p "$(dirname "$OPENAPI_OUTPUT")"
+          python -m bedrock_server_manager.web.contract --output "$OPENAPI_OUTPUT"
+          hash=$(sha256sum "$OPENAPI_OUTPUT" | awk '{print $1}')
+          if [ -n "$EXPECTED_HASH" ] && [ "$hash" != "$EXPECTED_HASH" ]; then
+            echo "::error::Contract hash mismatch: expected $EXPECTED_HASH, got $hash"
+            exit 1
+          fi
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git -C .bsm-backend rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Regenerate downstream artifacts
         run: ${{ inputs.generate-command }}
 
-      - name: Clean temporary backend checkout before diff check
+      - name: Check consumer changes
         id: changes
         run: |
-          rm -rf .bsm-backend
-          if [ -n "$(git status --porcelain)" ]; then
+          if [ -n "$(git status --porcelain -- . ':!.bsm-backend')" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -146,9 +144,36 @@ jobs:
         if: steps.changes.outputs.changed == 'true' && inputs.verify-command != ''
         run: ${{ inputs.verify-command }}
 
+      - name: Clean temporary backend checkout
+        run: rm -rf .bsm-backend
+
+      - name: Resolve sync token
+        if: steps.changes.outputs.changed == 'true'
+        id: auth
+        uses: DMedina559/.github/actions/get-sync-token@main
+        with:
+          app-id: ${{ secrets.SYNC_APP_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          fallback-token: ${{ secrets.CROSS_REPO_TOKEN }}
+
+      - name: Validate sync token
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Configure SYNC_APP_ID and SYNC_APP_PRIVATE_KEY or CROSS_REPO_TOKEN."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY" --silent || {
+            echo "::error::Sync token is invalid or cannot access the target repository."
+            exit 1
+          }
+
       - name: Create or update Pull Request
         if: steps.changes.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ steps.auth.outputs.token }}
           base: ${{ inputs.target-branch }}
@@ -157,9 +182,9 @@ jobs:
           title: ${{ inputs.pr-title }}
           commit-message: ${{ inputs.pr-title }}
           body: |
-            Automated sync triggered by `DMedina559/bedrock-server-manager` (`${{ inputs.backend-ref }}`).
+            Automated sync triggered by `DMedina559/bedrock-server-manager` (`${{ steps.export.outputs.sha }}`).
 
-            - Contract SHA-256: `${{ inputs.contract-hash || steps.export.outputs.hash }}`
+            - Contract SHA-256: `${{ steps.export.outputs.hash }}`
             - Consumer verification ran before opening/updating this PR.
           labels: |
             chore
