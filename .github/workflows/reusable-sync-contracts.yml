@@ -28,6 +28,11 @@ on:
         required: false
         default: '24'
         type: string
+      cache-npm:
+        description: Whether to cache npm dependencies when setting up Node.js
+        required: false
+        default: true
+        type: boolean
       install-command:
         description: Command to install caller dependencies before codegen
         required: false
@@ -97,7 +102,7 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
-          cache: npm
+          cache: ${{ inputs.cache-npm && 'npm' || '' }}
 
       - name: Install target repository dependencies
         if: inputs.install-command != ''
