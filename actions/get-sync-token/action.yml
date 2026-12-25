@@ -27,6 +27,12 @@ outputs:
   token:
     description: Resolved token for cross-repo dispatch and PR creation
     value: ${{ steps.app-token.outputs.token || inputs.fallback-token }}
+  author:
+    description: Git author identity (GitHub App bot when configured, otherwise github-actions[bot])
+    value: ${{ steps.identity.outputs.author }}
+  committer:
+    description: Git committer identity (GitHub App bot when configured, otherwise github-actions[bot])
+    value: ${{ steps.identity.outputs.committer }}
 
 runs:
   using: composite
@@ -40,3 +46,23 @@ runs:
         private-key: ${{ inputs.private-key }}
         owner: ${{ inputs.owner }}
         repositories: ${{ inputs.repositories }}
+
+    - name: Resolve git bot identity
+      id: identity
+      shell: bash
+      env:
+        APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        GH_TOKEN: ${{ steps.app-token.outputs.token || inputs.fallback-token }}
+      run: |
+        identity="github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
+        if [ -n "$APP_SLUG" ]; then
+          bot_login="${APP_SLUG}[bot]"
+          bot_id=$(gh api "users/${bot_login}" --jq '.id' 2>/dev/null || true)
+          if [ -n "$bot_id" ]; then
+            identity="${bot_login} <${bot_id}+${bot_login}@users.noreply.github.com>"
+          else
+            identity="${bot_login} <${bot_login}@users.noreply.github.com>"
+          fi
+        fi
+        echo "author=${identity}" >> "$GITHUB_OUTPUT"
+        echo "committer=${identity}" >> "$GITHUB_OUTPUT"

@@ -145,10 +145,22 @@ jobs:
         run: ${{ inputs.verify-command }}
 
       - name: Clean temporary backend checkout
+        if: always()
         run: rm -rf .bsm-backend
 
-      - name: Resolve sync token
+      - name: Re-check changes before opening PR
+        id: final_changes
         if: steps.changes.outputs.changed == 'true'
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Working tree is clean after verification; skipping PR creation."
+          fi
+
+      - name: Resolve sync token
+        if: steps.final_changes.outputs.changed == 'true'
         id: auth
         uses: DMedina559/.github/actions/get-sync-token@main
         with:
@@ -158,7 +170,7 @@ jobs:
           fallback-token: ${{ secrets.CROSS_REPO_TOKEN }}
 
       - name: Validate sync token
-        if: steps.changes.outputs.changed == 'true'
+        if: steps.final_changes.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
@@ -172,10 +184,12 @@ jobs:
           }
 
       - name: Create or update Pull Request
-        if: steps.changes.outputs.changed == 'true'
+        if: steps.final_changes.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ steps.auth.outputs.token }}
+          author: ${{ steps.auth.outputs.author }}
+          committer: ${{ steps.auth.outputs.committer }}
           base: ${{ inputs.target-branch }}
           branch: ${{ inputs.pr-branch }}
           delete-branch: true
